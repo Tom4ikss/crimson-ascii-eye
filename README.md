@@ -51,6 +51,51 @@ python crimson_eye.py
 - `G` — glitch pulse
 - `Esc` — quit
 
+> On Python versions that have no `pygame` wheels yet, `pip install numpy pygame-ce` works as a drop-in replacement.
+
+---
+
+## Terminal & macOS wallpaper versions (this fork)
+
+Three more ways to run the eye, all driven by the same engine as `crimson_eye.py`.
+
+### Terminal (Python) — `term_eye.py`
+
+Draws the eye right in the terminal with ANSI colors and follows the mouse via xterm mouse tracking. If the terminal sends no mouse events, the eye looks around on its own.
+
+```bash
+pip install numpy
+python term_eye.py            # [--fps 30] [--idle-fps 12] [--256] [--cell-ratio 0.5]
+```
+
+- Redraws only changed cells and uses synchronized output, so it stays smooth in fast terminals (Ghostty, iTerm2, WezTerm, kitty).
+- Drops to `--idle-fps` while the terminal window is not focused.
+- Controls: mouse — look, click / `Space` — blink, `G` — glitch, `Q` / `Esc` — quit.
+
+### Terminal (Rust) — `term-rs/`
+
+Same terminal frontend, with the engine ported to Rust (frame-identical to the Python engine) and about 5× less CPU.
+
+```bash
+cd term-rs
+cargo build --release
+./target/release/crimson-eye  # same flags as term_eye.py
+```
+
+### macOS live wallpaper — `wallpaper-mac/`
+
+A small menu bar app that puts the eye on the desktop of every screen and Space, under the desktop icons, and makes it follow the cursor across the whole desktop. The engine runs on the GPU (WebGL2, `eye.html`) with the original palette from `index.html`.
+
+```bash
+./wallpaper-mac/build.sh
+open wallpaper-mac/build/CrimsonEye.app
+```
+
+- Menu bar icon: frame rate, symbol size, pause, quit.
+- Clicks pass through to the desktop; rendering pauses while the desktop is covered, the screen is locked or the display sleeps.
+- The menu bar tint comes from the system wallpaper underneath, so set it to black (System Settings → Wallpaper → Colors) for a dark menu bar.
+- Requires the Xcode Command Line Tools (`swiftc`), macOS 13+.
+
 ---
 
 ## License

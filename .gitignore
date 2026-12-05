@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+.venv/
+
+# Rust
+term-rs/target/
+
+# macOS wallpaper app build output
+wallpaper-mac/build/
+
+.DS_Store

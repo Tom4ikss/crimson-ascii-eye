@@ -1,0 +1,13 @@
+[package]
+name = "crimson-eye"
+version = "0.1.0"
+edition = "2024"
+description = "Crimson ASCII Eye rendered directly in the terminal"
+
+[dependencies]
+crossterm = "0.29.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

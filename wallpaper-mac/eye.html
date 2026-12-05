@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Crimson ASCII Eye — wallpaper</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #030304; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// Same engine as crimson_eye.py / term-rs (engine.rs), evaluated on the GPU:
+//   pass 1: one fragment per ASCII cell -> eye color (cols x rows texture)
+//   pass 2: one fragment per screen pixel -> glyph from a font atlas tinted with the cell color
+// The CPU only runs the gaze physics.
+(() => {
+  "use strict";
+
+  const RAMP = " .,:;!/|\\~+-=?*#%@MW&8$";
+  const BG = [3 / 255, 3 / 255, 4 / 255];
+
+  const canvas = document.getElementById("c");
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "low-power" });
+  if (!gl) { document.body.style.background = "#300"; return; }
+  const halfFloat = !!gl.getExtension("EXT_color_buffer_float");
+
+  // ---------------------------------------------------------------- shaders
+  const VERT = `#version 300 es
+  in vec2 aPos;
+  void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+  const ENGINE = `#version 300 es
+  precision highp float;
+  precision highp int;
+  uniform highp sampler2D uTex;   // 512x512 procedural iris/skin texture
+  uniform vec2 uGrid;             // cols, rows
+  uniform float uAspectZoom, uZoom;
+  uniform vec4 uRot;              // cos(-yaw), sin(-yaw), cos(pitch), sin(pitch)
+  uniform float uPupilR, uWarpK, uLid, uGaze, uSkinShift, uThreatIris, uThreatSkin;
+  uniform vec4 uSpec;             // catchlight offsets
+  out vec4 outColor;
+
+  const float RS = 1.18;
+  const float IO = 0.34;
+
+  float ss(float e0, float e1, float x) {
+    float t = clamp((x - e0) / (e1 - e0 + 1e-8), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+  }
+  float hn(float x, float y, float s) {
+    float n = sin(x * 2.3 + y * 3.1 + s) * 0.45
+            + cos(x * 5.7 - y * 4.9 + s * 1.6) * 0.30
+            + sin(x * 13.1 + y * 11.7 - s * 2.1) * 0.15
+            + cos(x * 27.3 - y * 23.9 + s * 0.7) * 0.10;
+    return 0.5 + 0.5 * n;
+  }
+  vec3 tex(float u, float v) {
+    ivec2 p = ivec2(clamp(int(u * 511.0), 0, 511), clamp(int(v * 511.0), 0, 511));
+    return texelFetch(uTex, p, 0).rgb;
+  }
+
+  vec3 eyeball(float ax, float ay, float nx, float ny, float nz, float ty, float upper, float lower) {
+    float x1 = nx * uRot.x + nz * uRot.y;
+    float z1 = -nx * uRot.y + nz * uRot.x;
+    float y2 = ny * uRot.z - z1 * uRot.w;
+    float z2 = ny * uRot.w + z1 * uRot.z;
+    float proj = 0.54 / max(z2 + 0.50, 0.35);
+    float ui = 0.50 + x1 * proj;
+    float vi = 0.50 + y2 * proj;
+    float du = ui - 0.50, dv = vi - 0.50;
+    float rad = sqrt(du * du + dv * dv);
+    float ang = atan(dv, du);
+
+    vec3 eye;
+    if (rad >= IO) {
+      float veins = pow(abs(sin(ang * 14.0 + sin(rad * 22.0) * 2.2)), 9.0) * ss(IO, IO + 0.20, rad);
+      float spl = hn(ui * 22.0, vi * 22.0, 3.1);
+      bool scratch = abs(sin(vi * 95.0 + cos(ui * 12.0))) > 0.96 && spl > 0.62;
+      if (spl > 0.87 || scratch) {
+        eye = vec3(0.02);
+      } else {
+        float sh = clamp(0.95 - (rad - IO) * 1.15 - 0.18 * (1.0 - nz), 0.22, 1.0);
+        eye = clamp(vec3(sh + veins * 0.40, sh * (1.0 - veins * 0.88), sh * (1.0 - veins * 0.90)), 0.0, 1.0);
+      }
+    } else if (rad < uPupilR) {
+      eye = vec3(0.01);
+    } else {
+      float rw = rad * (1.0 + ss(IO, 0.06, rad) * uWarpK);
+      vec3 rf = tex(0.50 + cos(ang) * rw, 0.50 + sin(ang) * rw);
+      float rl = 0.30 * rf.r + 0.59 * rf.g + 0.11 * rf.b;
+      float shard = pow(abs(sin(ang * 7.0 + 0.35)), 10.0) * 0.85
+                  + pow(abs(cos(ang * 13.0 - 0.8)), 14.0) * 0.70
+                  + pow(abs(sin(ang * 23.0 + rad * 18.0)), 6.0) * 0.45;
+      float d = rad - (IO - 0.055);
+      float rim = exp(-(d * d) / 0.0022) * (0.45 + 0.85 * hn(ang * 4.5, rad * 20.0, 1.7));
+      float iw = clamp((rl > 0.42 ? 0.88 : 0.0) + shard * 0.72 + rim * 0.78, 0.0, 1.0);
+      float fib = 0.42 + 0.58 * abs(sin(ang * 28.0 + sin(rad * 25.0) * 1.6));
+      float cr = clamp((0.52 + 0.55 * rf.r + 0.38 * fib) * uThreatIris, 0.0, 1.0);
+      eye = clamp(vec3(max(cr * 0.95, iw), iw * 0.95 + cr * 0.12, iw * 0.96 + cr * 0.14), 0.0, 1.0);
+      if (rad >= IO - 0.032) eye *= vec3(0.22, 0.06, 0.06);
+    }
+
+    float a1 = ax + uSpec.x, b1 = ay + uSpec.y;
+    float a2 = ax + uSpec.z, b2 = ay + uSpec.w;
+    float glint = clamp(exp(-(a1 * a1 + b1 * b1) / 0.0055) + 0.85 * exp(-(a2 * a2 + b2 * b2) / 0.0025), 0.0, 1.0) * 0.98;
+    eye = clamp(eye + glint, 0.0, 1.0);
+
+    float ls = ss(0.0, 0.14, ty - upper) * ss(0.0, 0.06, lower - ty);
+    return eye * vec3(0.28 + 0.72 * ls, 0.16 + 0.84 * ls, 0.16 + 0.84 * ls);
+  }
+
+  void main() {
+    float c = floor(gl_FragCoord.x), r = floor(gl_FragCoord.y);
+    float gx = uGrid.x > 1.0 ? -1.0 + 2.0 * c / (uGrid.x - 1.0) : -1.0;
+    float gy = uGrid.y > 1.0 ? -1.0 + 2.0 * r / (uGrid.y - 1.0) : -1.0;
+    float ax = gx * uAspectZoom, ay = gy * uZoom;
+    float nz = sqrt(max(RS * RS - (ax * ax + ay * ay), 0.0)) / RS;
+    float tx = ax * 0.97 + ay * 0.20;
+    float ty = -ax * 0.20 + ay * 0.97;
+    float txa = abs(tx);
+    float tq = tx / 1.46;
+    float arch = pow(clamp(1.0 - tq * tq, 0.0, 1.0), 0.70);
+    float upper = -uLid * 0.92 * arch + uGaze * 0.62;
+    float lower = uLid * 0.80 * arch + uGaze * 0.34;
+
+    vec3 px;
+    if (ty > upper && ty < lower && txa < 1.46) {
+      px = eyeball(ax, ay, ax / RS, ay / RS, nz, ty, upper, lower);
+    } else {
+      float mid = (upper + lower) * 0.5;
+      float sg = ty > mid ? 1.0 : (ty < mid ? -1.0 : 0.0);
+      vec3 sr = tex(0.5 + ax * 0.34, 0.5 + ay * 0.45 + uSkinShift * sg);
+      float lum = clamp(0.35 * sr.r + 0.50 * sr.g + 0.35 * hn(ax * 7.0, ay * 8.0, 2.4), 0.0, 1.0);
+      px = lum > 0.62 ? vec3(0.92, 0.88, 0.90)
+         : lum > 0.22 ? vec3(clamp(lum * 1.15 * uThreatSkin, 0.30, 0.85), lum * 0.16, lum * 0.18)
+         : vec3(0.03, 0.02, 0.02);
+    }
+
+    float lu = sin(tx * 24.0 + sin(ty * 15.0) * 2.1) + 0.6 * cos(tx * 43.0 - ty * 10.0);
+    float ll = sin(tx * 20.0 - cos(ty * 13.0) * 1.8) + 0.55 * cos(tx * 39.0 + ty * 9.0);
+    bool lashU = ty <= upper + 0.05 && ty > upper - 0.40 && txa < 1.42 && lu > 0.28 + (upper - ty) * 1.9;
+    bool lashL = ty >= lower - 0.04 && ty < lower + 0.32 && txa < 1.40 && ll > 0.38 + (ty - lower) * 2.2;
+    bool rim = abs(ty - upper) < 0.048 || abs(ty - lower) < 0.036;
+    if ((lashU || lashL || rim) && txa < 1.46) px = vec3(0.02, 0.01, 0.01);
+
+    outColor = vec4(px, 1.0);
+  }`;
+
+  const COMPOSE = `#version 300 es
+  precision highp float;
+  precision highp int;
+  uniform sampler2D uCells;   // pass 1 output, cols x rows
+  uniform sampler2D uAtlas;   // glyph atlas, white glyphs in alpha
+  uniform vec2 uCanvas;       // canvas size in px
+  uniform vec2 uCell;         // cell size in px (integers)
+  uniform vec2 uOff;          // grid offset in px
+  uniform ivec2 uGrid;
+  uniform vec3 uBg;
+  out vec4 outColor;
+
+  // Palette of the original index.html (Wallpaper Engine version by the repo author):
+  // 16 chalk grays, 16 muted oxblood accents, 16 accent->chalk blends.
+  const vec3 ACCENT = vec3(0.62, 0.08, 0.10);
+
+  float step16(float x) { return floor(clamp(x * 15.0, 0.0, 15.0)) / 15.0; }
+
+  vec3 authorColor(vec3 c) {
+    float lum = max(max(c.r, c.g), c.b);
+    // how white the engine color is: ~1 for chalk/sclera, ~0.15 for pure crimson
+    float white = min(c.g, c.b) / max(c.r, 1e-4);
+    if (white > 0.85) {
+      return (0.16 + step16(lum) * 0.78) * vec3(0.95, 0.96, 0.99);
+    }
+    if (white < 0.30 || lum < 0.48) {
+      float k = 0.14 + step16(lum) * 0.88;
+      return min(vec3(1.0), vec3(ACCENT.r, ACCENT.g + 0.015, ACCENT.b + 0.020) * k);
+    }
+    float mixWhite = clamp((white - 0.30) / 0.55, 0.0, 1.0);
+    float m = step16(mixWhite * min(1.0, (lum - 0.35) / 0.65));
+    return min(vec3(1.0), vec3(ACCENT.r * 0.94, ACCENT.g + 0.02, ACCENT.b + 0.025) * (1.0 - m)
+                        + vec3(0.88, 0.89, 0.92) * m);
+  }
+
+  void main() {
+    vec2 p = vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y) - uOff; // top-left origin
+    ivec2 cell = ivec2(floor(p / uCell));
+    if (p.x < 0.0 || p.y < 0.0 || cell.x >= uGrid.x || cell.y >= uGrid.y) { outColor = vec4(uBg, 1.0); return; }
+    vec3 rgb = floor(texelFetch(uCells, cell, 0).rgb * 255.0) / 255.0;
+    // static xerox grain, +-0.06 per cell
+    float grain = (fract(sin(dot(vec2(cell), vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.12;
+    float density = clamp(max(max(rgb.r, rgb.g), rgb.b) + grain * 0.6, 0.0, 1.0);
+    if (density <= 0.10) { outColor = vec4(uBg, 1.0); return; }
+    int idx = min(int(density * 22.0), 22);
+    ivec2 local = ivec2(p - vec2(cell) * uCell);
+    float a = texelFetch(uAtlas, ivec2(idx * int(uCell.x) + local.x, local.y), 0).a;
+    outColor = vec4(mix(uBg, authorColor(rgb), a), 1.0);
+  }`;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  function program(fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, VERT));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(p, 0, "aPos");
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {};
+    const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) {
+      const name = gl.getActiveUniform(p, i).name;
+      u[name] = gl.getUniformLocation(p, name);
+    }
+    return { p, u };
+  }
+  const engineProg = program(ENGINE);
+  const composeProg = program(COMPOSE);
+
+  const quad = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  function makeTex(w, h, internal, format, type, data) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+
+  // ------------------------------------------- procedural texture (Texture::build)
+  function hashNoise(x, y, s) {
+    const n = Math.sin(x * 2.3 + y * 3.1 + s) * 0.45
+            + Math.cos(x * 5.7 - y * 4.9 + s * 1.6) * 0.30
+            + Math.sin(x * 13.1 + y * 11.7 - s * 2.1) * 0.15
+            + Math.cos(x * 27.3 - y * 23.9 + s * 0.7) * 0.10;
+    return 0.5 + 0.5 * n;
+  }
+  const clamp01 = (x) => Math.min(1, Math.max(0, x));
+  function smooth(e0, e1, x) {
+    const t = clamp01((x - e0) / (e1 - e0 + 1e-8));
+    return t * t * (3 - 2 * t);
+  }
+  function buildTexture() {
+    const N = 512, data = new Float32Array(N * N * 4);
+    for (let iy = 0; iy < N; iy++) {
+      const v = iy / (N - 1);
+      for (let ix = 0; ix < N; ix++) {
+        const u = ix / (N - 1);
+        const du = u - 0.5, dv = v - 0.5;
+        const rad = Math.sqrt(du * du + dv * dv), ang = Math.atan2(dv, du);
+        const n1 = hashNoise(u * 6.5, v * 6.5, 1.3);
+        const n2 = hashNoise(u * 14, v * 14, 3.7);
+        const n3 = hashNoise(u * 29, v * 29, 7.1);
+        const fbm = 0.52 * n1 + 0.32 * n2 + 0.16 * n3;
+        const rays = 0.48 * Math.abs(Math.sin(ang * 8 + n1 * 1.4)) ** 3
+                   + 0.36 * Math.abs(Math.cos(ang * 15 - rad * 18)) ** 4
+                   + 0.28 * Math.abs(Math.sin(ang * 27 + Math.sin(rad * 22) * 1.8)) ** 2;
+        const ip = clamp01(0.28 + 0.52 * fbm + 0.42 * rays - 0.38 * Math.exp(-((rad - 0.17) ** 2) / 0.008));
+        const cheek = Math.exp(-(((u - 0.26) ** 2) / 0.08 + ((v - 0.78) ** 2) / 0.06)) * 0.42;
+        const brow = Math.exp(-(((u - 0.72) ** 2) / 0.10 + ((v - 0.22) ** 2) / 0.05)) * 0.24;
+        const sv = clamp01(fbm * 0.88 + cheek + brow - 0.16);
+        const k = smooth(0.38, 0.30, rad);
+        const o = (iy * N + ix) * 4;
+        data[o]     = clamp01(0.42 + 0.58 * ip) * k + clamp01(sv * 1.12) * (1 - k);
+        data[o + 1] = clamp01((ip - 0.24) * 1.05) * k + clamp01((sv - 0.28) * 1.25) * (1 - k);
+        data[o + 2] = clamp01((ip - 0.22) * 1.08) * k + clamp01((sv - 0.26) * 1.25) * (1 - k);
+        data[o + 3] = 1;
+      }
+    }
+    return makeTex(N, N, gl.RGBA32F, gl.RGBA, gl.FLOAT, data);
+  }
+  const eyeTex = buildTexture();
+
+  // ------------------------------------------------------------- layout
+  let cellW = 6, cellH = 12; // points, like a terminal at ~10pt font
+  let L = null;              // current layout
+
+  function buildAtlas(cw, ch) {
+    const c = document.createElement("canvas");
+    c.width = cw * RAMP.length;
+    c.height = ch;
+    const x = c.getContext("2d");
+    x.fillStyle = "#fff";
+    x.textAlign = "center";
+    x.textBaseline = "middle";
+    x.font = `${Math.round(ch * 0.8)}px "SF Mono", Menlo, Monaco, monospace`;
+    for (let i = 1; i < RAMP.length; i++) x.fillText(RAMP[i], i * cw + cw / 2, ch / 2 + ch * 0.04);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    return makeTex(c.width, c.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  }
+
+  function layout() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.max(1, Math.round(innerWidth * dpr));
+    const H = Math.max(1, Math.round(innerHeight * dpr));
+    canvas.width = W;
+    canvas.height = H;
+    const cw = Math.max(2, Math.round(cellW * dpr));
+    const ch = Math.max(4, Math.round(cellH * dpr));
+    const cols = Math.max(20, Math.floor(W / cw));
+    const rows = Math.max(10, Math.floor(H / ch));
+    const aspect = (cols * (cw / ch)) / rows;
+    const zoom = Math.max(1, 1.6 / aspect);
+
+    if (L) {
+      gl.deleteTexture(L.cells);
+      gl.deleteTexture(L.atlas);
+      gl.deleteFramebuffer(L.fbo);
+    }
+    const cells = halfFloat
+      ? makeTex(cols, rows, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, null)
+      : makeTex(cols, rows, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cells, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    L = {
+      W, H, cw, ch, cols, rows, aspect, zoom, cells, fbo,
+      atlas: buildAtlas(cw, ch),
+      offX: Math.floor((W - cols * cw) / 2),
+      offY: Math.floor((H - rows * ch) / 2),
+    };
+  }
+  layout();
+  addEventListener("resize", layout);
+  window.eyeSetCell = (w, h) => { cellW = w; cellH = h; layout(); };
+
+  // ------------------------------------------------------------- physics
+  const phys = { yaw: 0, pitch: 0, vyaw: 0, vpitch: 0, pupil: 1 };
+  function stepPhysics(dt, mx, my, t, blink) {
+    const saccX = 0.014 * Math.sin(t * 7.3) + 0.008 * Math.cos(t * 17.1);
+    const saccY = 0.010 * Math.cos(t * 6.1) + 0.006 * Math.sin(t * 14.9);
+    const desYaw = Math.min(0.62, Math.max(-0.62, mx * 0.56 + saccX));
+    const desPitch = Math.min(0.46, Math.max(-0.46, my * 0.44 + saccY));
+    phys.vyaw += ((desYaw - phys.yaw) * 78 - phys.vyaw * 14.5) * dt;
+    phys.vpitch += ((desPitch - phys.pitch) * 78 - phys.vpitch * 14.5) * dt;
+    phys.yaw += phys.vyaw * dt;
+    phys.pitch += phys.vpitch * dt;
+    const prox = clamp01(1 - Math.hypot(mx, my) / 0.85);
+    const threat = Math.min(1.2, Math.max(0, prox * 0.85));
+    phys.pupil += (1.12 - 0.46 * prox - phys.pupil) * Math.min(1, dt * 11);
+    const lid = Math.min(0.88, Math.max(0.02, (0.72 - 0.06 * prox) * (1 - blink)));
+    return { yaw: phys.yaw, pitch: phys.pitch, pupil: phys.pupil, lid, threat };
+  }
+
+  // ------------------------------------------------------------- input
+  let mx = 0, my = 0, lastMouse = -1e9;
+  addEventListener("mousemove", (e) => {
+    mx = (e.clientX / innerWidth) * 2 - 1;
+    my = (e.clientY / innerHeight) * 2 - 1;
+    lastMouse = performance.now() / 1000;
+  });
+
+  // ------------------------------------------------------------- frame
+  const t0 = performance.now();
+  let last = t0, nextBlink = 3.2, blinkT = -1;
+
+  function frame(now) {
+    const t = (now - t0) / 1000;
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+
+    let tx = mx, ty = my;
+    if (now / 1000 - lastMouse > 3) { // no mouse for a while -> look around
+      tx = 0.75 * Math.sin(t * 0.43) * Math.cos(t * 0.17);
+      ty = 0.55 * Math.sin(t * 0.31 + 1.3);
+    }
+    if (t > nextBlink && blinkT < 0) {
+      blinkT = 0;
+      nextBlink = t + 3.4 + (Math.sin(t * 2.1) + 1) * 1.3;
+    }
+    let blink = 0;
+    if (blinkT >= 0) {
+      blinkT += dt;
+      if (blinkT < 0.24) blink = Math.sin((blinkT / 0.24) * Math.PI);
+      else blinkT = -1;
+    }
+    const p = stepPhysics(dt, tx, ty, t, blink);
+    runEngine(p, L.fbo, L.cols, L.rows, L.aspect, L.zoom);
+
+    // pass 2: glyphs, one fragment per pixel
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, L.W, L.H);
+    gl.useProgram(composeProg.p);
+    const v = composeProg.u;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, L.cells);
+    gl.uniform1i(v.uCells, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, L.atlas);
+    gl.uniform1i(v.uAtlas, 1);
+    gl.uniform2f(v.uCanvas, L.W, L.H);
+    gl.uniform2f(v.uCell, L.cw, L.ch);
+    gl.uniform2f(v.uOff, L.offX, L.offY);
+    gl.uniform2i(v.uGrid, L.cols, L.rows);
+    gl.uniform3f(v.uBg, BG[0], BG[1], BG[2]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    requestAnimationFrame(frame);
+  }
+
+  /** Pass 1: evaluates the eye engine into `fbo` (cols x rows, one texel per cell). */
+  function runEngine(p, fbo, cols, rows, aspect, zoom) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, cols, rows);
+    gl.useProgram(engineProg.p);
+    const u = engineProg.u;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, eyeTex);
+    gl.uniform1i(u.uTex, 0);
+    gl.uniform2f(u.uGrid, cols, rows);
+    gl.uniform1f(u.uAspectZoom, aspect * zoom);
+    gl.uniform1f(u.uZoom, zoom);
+    gl.uniform4f(u.uRot, Math.cos(-p.yaw), Math.sin(-p.yaw), Math.cos(p.pitch), Math.sin(p.pitch));
+    gl.uniform1f(u.uPupilR, 0.135 * p.pupil);
+    gl.uniform1f(u.uWarpK, (1 / Math.max(0.48, p.pupil) - 1) * 0.52);
+    gl.uniform1f(u.uLid, p.lid);
+    gl.uniform1f(u.uGaze, p.pitch * 0.32);
+    gl.uniform1f(u.uSkinShift, (0.72 - p.lid) * 0.22);
+    gl.uniform1f(u.uThreatIris, 1 + 0.45 * p.threat);
+    gl.uniform1f(u.uThreatSkin, 1 + 0.25 * p.threat);
+    gl.uniform4f(u.uSpec, 0.18 - p.yaw * 0.45, 0.16 - p.pitch * 0.45, -0.24 - p.yaw * 0.35, -0.12 - p.pitch * 0.35);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /**
+   * Test hook, mirrors `crimson-eye --dump`: fresh physics, `steps` steps at 30 fps toward
+   * (mx, my), one grain-free frame on a cols x rows grid with 1:2 cells.
+   * Returns the ASCII chars and per-channel color sums.
+   */
+  window.eyeDump = (cols, rows, steps, mx, my) => {
+    const saved = { ...phys };
+    Object.assign(phys, { yaw: 0, pitch: 0, vyaw: 0, vpitch: 0, pupil: 1 });
+    let p;
+    for (let i = 0; i < steps; i++) p = stepPhysics(1 / 30, mx, my, i / 30, 0);
+    Object.assign(phys, saved);
+
+    const aspect = (cols * 0.5) / rows, zoom = Math.max(1, 1.6 / aspect);
+    const tex = makeTex(cols, rows, gl.RGBA32F, gl.RGBA, gl.FLOAT, null);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    runEngine(p, fbo, cols, rows, aspect, zoom);
+    const px = new Float32Array(cols * rows * 4);
+    gl.readPixels(0, 0, cols, rows, gl.RGBA, gl.FLOAT, px);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteFramebuffer(fbo);
+    gl.deleteTexture(tex);
+
+    let chars = "";
+    const sums = [0, 0, 0];
+    for (let i = 0; i < cols * rows; i++) {
+      const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+      const d = clamp01(Math.max(r, g, b));
+      if (d > 0.10) {
+        chars += RAMP[Math.min(22, Math.floor(d * 22))];
+        sums[0] += Math.floor(clamp01(r) * 255);
+        sums[1] += Math.floor(clamp01(g) * 255);
+        sums[2] += Math.floor(clamp01(b) * 255);
+      } else {
+        chars += " ";
+      }
+    }
+    return { chars, sums };
+  };
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
